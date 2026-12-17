@@ -17,6 +17,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -39,6 +40,8 @@ class MainActivity : Activity() {
     private lateinit var camSpinner: Spinner
     private lateinit var qualSpinner: Spinner
     private lateinit var orientSpinner: Spinner
+    private lateinit var aspectSpinner: Spinner
+    private lateinit var shapeText: TextView
     private lateinit var micSpinner: Spinner
     private lateinit var previewCheck: CheckBox
     private lateinit var permBtn: Button
@@ -68,6 +71,10 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
+    private var savedMicKey: String? = null
+    private var micRestored = false
+
     // ------------------------------------------------------------------ UI
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -96,10 +103,16 @@ class MainActivity : Activity() {
         })
 
         statusText = TextView(this).apply { textSize = 22f; setTextColor(Color.WHITE); setPadding(0, dp(18), 0, 0) }
+        shapeText = TextView(this).apply {
+            textSize = 18f
+            setTextColor(Color.parseColor("#FFD54F"))
+            setPadding(0, dp(4), 0, dp(4))
+        }
         micText = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE) }
         warnText = TextView(this).apply { textSize = 14f; setTextColor(Color.rgb(255, 120, 120)) }
         levelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         col.addView(statusText)
+        col.addView(shapeText)
         col.addView(micText)
         col.addView(levelBar, LinearLayout.LayoutParams(-1, dp(14)).apply { topMargin = dp(6) })
         col.addView(warnText)
@@ -115,9 +128,12 @@ class MainActivity : Activity() {
         col.addView(heading("QUALITY"))
         qualSpinner = spinner(listOf("1080p (Full HD)", "720p"))
         col.addView(qualSpinner)
-        col.addView(heading("VIDEO SHAPE"))
-        orientSpinner = spinner(listOf("Portrait (vertical)", "Landscape (wide)"))
+        col.addView(heading("HOW YOU'LL HOLD THE PHONE"))
+        orientSpinner = spinner(listOf("Portrait – hold upright", "Landscape – hold sideways"))
         col.addView(orientSpinner)
+        col.addView(heading("FRAME"))
+        aspectSpinner = spinner(listOf("Wide angle 4:3 (full sensor, like photo mode)", "Standard 16:9"))
+        col.addView(aspectSpinner)
         col.addView(heading("MICROPHONE"))
         micSpinner = spinner(listOf("Auto"))
         col.addView(micSpinner)
@@ -143,6 +159,47 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#121212"))
             addView(col)
         })
+
+        // Bring back the settings used last time.
+        camSpinner.setSelection(prefs.getInt("cam", 0))
+        qualSpinner.setSelection(prefs.getInt("quality", 0))
+        orientSpinner.setSelection(prefs.getInt("orient", 0))
+        aspectSpinner.setSelection(prefs.getInt("aspect", 0))
+        previewCheck.isChecked = prefs.getBoolean("preview", true)
+        savedMicKey = prefs.getString("mic", null)
+
+        val onChange = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateShapeText()
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        orientSpinner.onItemSelectedListener = onChange
+        aspectSpinner.onItemSelectedListener = onChange
+        updateShapeText()
+    }
+
+    private fun isLandscape() = orientSpinner.selectedItemPosition == 1
+    private fun isWide() = aspectSpinner.selectedItemPosition == 0
+
+    private fun updateShapeText() {
+        if (recording) return
+        val frame = if (isWide()) "4:3 wide angle" else "16:9"
+        shapeText.text = if (isLandscape()) "LANDSCAPE · $frame\nHold the phone sideways"
+        else "PORTRAIT · $frame\nHold the phone upright"
+    }
+
+    private fun micKey(d: AudioDeviceInfo) = "${d.type}|${d.productName}"
+
+    private fun saveSettings() {
+        val mic = selectedMicId().let { id -> micDevices.firstOrNull { it.id == id } }
+        prefs.edit()
+            .putInt("cam", camSpinner.selectedItemPosition)
+            .putInt("quality", qualSpinner.selectedItemPosition)
+            .putInt("orient", orientSpinner.selectedItemPosition)
+            .putInt("aspect", aspectSpinner.selectedItemPosition)
+            .putBoolean("preview", previewCheck.isChecked)
+            .putString("mic", mic?.let { micKey(it) })
+            .apply()
+        savedMicKey = mic?.let { micKey(it) }
     }
 
     override fun onStart() {
@@ -168,7 +225,7 @@ class MainActivity : Activity() {
 
     private fun render(s: RecSnapshot) {
         recording = s.recording
-        val settings = listOf(camSpinner, qualSpinner, orientSpinner, micSpinner, previewCheck)
+        val settings = listOf(camSpinner, qualSpinner, orientSpinner, aspectSpinner, micSpinner, previewCheck)
         settings.forEach { it.isEnabled = !s.recording }
         testBtn.isEnabled = !s.recording
         if (s.recording) {
@@ -176,6 +233,8 @@ class MainActivity : Activity() {
             statusText.text = "● Recording  %02d:%02d".format(s.seconds / 60, s.seconds % 60)
             statusText.setTextColor(Color.rgb(255, 90, 90))
             micText.text = "Recording from: ${s.micLabel}"
+            shapeText.text = "${s.shape}  ·  ${s.size}" +
+                if (s.holdOk) "" else "\n⚠ " + (if (isLandscape()) "Hold the phone sideways" else "Hold the phone upright")
             levelBar.progress = s.level
             startBtn.text = "■  Stop recording"
         } else {
@@ -186,6 +245,7 @@ class MainActivity : Activity() {
                 micText.text = "Pick a mic below, then tap \"Test mic\" to check it."
             }
             startBtn.text = "●  Start recording"
+            updateShapeText()
         }
         warnText.text = s.warning?.let { "⚠ $it" } ?: ""
         msgText.text = s.message ?: ""
@@ -200,7 +260,12 @@ class MainActivity : Activity() {
         val names = mutableListOf("Auto (USB / wireless mic if plugged in)")
         names.addAll(micDevices.map { Mics.label(it) })
         micSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
-        val idx = micDevices.indexOfFirst { it.id == keep }
+        var idx = micDevices.indexOfFirst { it.id == keep }
+        if (!micRestored && keep == -1) {
+            // first time: use the mic picked last time, if it's plugged in
+            savedMicKey?.let { key -> idx = micDevices.indexOfFirst { micKey(it) == key } }
+            if (idx >= 0) micRestored = true
+        }
         micSpinner.setSelection(if (idx >= 0) idx + 1 else 0)
         if (!recording && !tester.isRunning) {
             val external = micDevices.any { !Mics.isBuiltIn(it) }
@@ -248,11 +313,13 @@ class MainActivity : Activity() {
             return
         }
         tester.stop()
+        saveSettings()
         val i = Intent(this, RecordService::class.java)
             .setAction(RecordService.ACTION_START)
             .putExtra(RecordService.EXTRA_FRONT, camSpinner.selectedItemPosition == 1)
             .putExtra(RecordService.EXTRA_HEIGHT, if (qualSpinner.selectedItemPosition == 0) 1080 else 720)
-            .putExtra(RecordService.EXTRA_LANDSCAPE, orientSpinner.selectedItemPosition == 1)
+            .putExtra(RecordService.EXTRA_LANDSCAPE, isLandscape())
+            .putExtra(RecordService.EXTRA_WIDE, isWide())
             .putExtra(RecordService.EXTRA_MIC_ID, selectedMicId())
             .putExtra(RecordService.EXTRA_PREVIEW, previewCheck.isChecked)
         RecState.update { it.copy(message = null) }

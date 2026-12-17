@@ -12,6 +12,9 @@ data class RecSnapshot(
     val micLabel: String = "",     // the mic that is really being recorded
     val warning: String? = null,
     val previewShown: Boolean = false,
+    val shape: String = "",        // e.g. "PORTRAIT 4:3"
+    val size: String = "",         // e.g. "1080x1440"
+    val holdOk: Boolean = true,    // phone held the way the shape expects
     val message: String? = null
 )
 

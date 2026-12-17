@@ -39,6 +39,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Range
 import android.util.Size
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
@@ -59,6 +60,7 @@ class RecordService : Service() {
         const val EXTRA_FRONT = "front"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_LANDSCAPE = "landscape"
+        const val EXTRA_WIDE = "wide" // true = 4:3 full sensor, false = 16:9
         const val EXTRA_MIC_ID = "mic_id"
         const val EXTRA_PREVIEW = "preview"
         private const val CHANNEL = "recording"
@@ -86,6 +88,7 @@ class RecordService : Service() {
     // chosen settings
     private var front = false
     private var landscape = false
+    private var wide = false
     private var height = 1080
     private var wantPreview = true
     private var micDevice: AudioDeviceInfo? = null
@@ -105,6 +108,8 @@ class RecordService : Service() {
     private var micLost = false
     private var warningNow: String? = null
     private var lastWarning: String? = null
+    private var heldSideways: Boolean? = null
+    private var orientationListener: OrientationEventListener? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -146,6 +151,8 @@ class RecordService : Service() {
         front = i.getBooleanExtra(EXTRA_FRONT, false)
         height = i.getIntExtra(EXTRA_HEIGHT, 1080)
         landscape = i.getBooleanExtra(EXTRA_LANDSCAPE, false)
+        wide = i.getBooleanExtra(EXTRA_WIDE, false)
+        heldSideways = null
         wantPreview = i.getBooleanExtra(EXTRA_PREVIEW, true)
         val micId = i.getIntExtra(EXTRA_MIC_ID, -1)
 
@@ -202,18 +209,20 @@ class RecordService : Service() {
         chars = c
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: throw IllegalStateException("Camera has no video modes")
-        videoSize = pickVideoSize(map, height)
+        videoSize = pickVideoSize(map, height, if (wide) 4 else 16, if (wide) 3 else 9)
         previewSize = pickPreviewSize(map, videoSize)
         val sensor = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val deg = if (landscape) 90 else 0
         orientationHint = if (front) (sensor + deg) % 360 else (sensor - deg + 360) % 360
     }
 
-    private fun pickVideoSize(map: StreamConfigurationMap, h: Int): Size {
+    /** Picks a recording size with the wanted shape (rw:rh, e.g. 4:3) whose short side is close to h. */
+    private fun pickVideoSize(map: StreamConfigurationMap, h: Int, rw: Int, rh: Int): Size {
         val sizes = map.getOutputSizes(MediaRecorder::class.java).toList()
-        sizes.firstOrNull { it.height == h && it.width == h * 16 / 9 }?.let { return it }
-        sizes.filter { it.width * 9 == it.height * 16 && it.height <= h }
-            .maxByOrNull { it.height }?.let { return it }
+        val sameShape = sizes.filter { it.width * rh == it.height * rw }
+        sameShape.firstOrNull { it.height == h }?.let { return it }
+        sameShape.filter { it.height <= h }.maxByOrNull { it.height }?.let { return it }
+        sameShape.minByOrNull { it.height }?.let { return it }
         return sizes.filter { it.height <= h }.maxByOrNull { it.width * it.height } ?: sizes.first()
     }
 
@@ -223,6 +232,15 @@ class RecordService : Service() {
             .maxByOrNull { it.height }?.let { return it }
         return video
     }
+
+    private fun shapeLabel(): String =
+        (if (landscape) "LANDSCAPE " else "PORTRAIT ") + if (wide) "4:3" else "16:9"
+
+    /** Recorded size as it will play back, e.g. 1080x1440 for portrait. */
+    private fun sizeLabel(): String =
+        if (landscape) "${videoSize.width}x${videoSize.height}" else "${videoSize.height}x${videoSize.width}"
+
+    private fun holdOk(): Boolean = heldSideways?.let { it == landscape } ?: true
 
     // --------------------------------------------------------------- camera
 
@@ -342,6 +360,11 @@ class RecordService : Service() {
                         req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                         req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                         pickFpsRange()?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                        // No digital stabilisation: it crops the picture and makes it narrower.
+                        req.set(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                        )
                         s.setRepeatingRequest(req.build(), null, main)
                         if (!recording) startRecorder()
                     } catch (e: Exception) {
@@ -381,6 +404,7 @@ class RecordService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vlogcam:rec").apply {
             acquire(6 * 60 * 60 * 1000L)
         }
+        startOrientationWatch()
         updateRouting(r)
         updateNotification()
         main.post(ticker)
@@ -400,13 +424,17 @@ class RecordService : Service() {
             val label = micLabelNow
             val warn = warningNow
             val shown = overlay != null
+            val shape = shapeLabel()
+            val size = sizeLabel()
+            val hold = holdOk()
             RecState.update {
                 it.copy(
                     recording = true, seconds = secs, level = level, micLabel = label,
-                    warning = warn, previewShown = shown, message = null
+                    warning = warn, previewShown = shown, shape = shape, size = size,
+                    holdOk = hold, message = null
                 )
             }
-            overlay?.setStatus(time, label, level, warn != null)
+            overlay?.setStatus(time, label, level, warn != null, shape, hold, landscape)
             main.postDelayed(this, 150)
         }
     }
@@ -453,13 +481,28 @@ class RecordService : Service() {
         }
     }
 
+    /** Watches how the phone is physically held (works with auto-rotate off). */
+    private fun startOrientationWatch() {
+        val l = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(o: Int) {
+                if (o == ORIENTATION_UNKNOWN) return // lying flat: keep the last reading
+                if (o in 60..120 || o in 240..300) heldSideways = true
+                else if (o <= 30 || o >= 330 || o in 150..210) heldSideways = false
+            }
+        }
+        if (l.canDetectOrientation()) {
+            l.enable()
+            orientationListener = l
+        }
+    }
+
     // -------------------------------------------------------------- preview
 
     private fun showPreview() {
         if (overlay != null || stopped) return
         if (!Settings.canDrawOverlays(this)) return
         val o = PreviewOverlay(
-            this, wm, front, previewSize.width, previewSize.height,
+            this, wm, front, previewSize.width, previewSize.height, shapeLabel(),
             onStop = { finish("Recording stopped") },
             onHide = { hidePreview() },
             onTexture = { onPreviewTexture(it) }
@@ -501,6 +544,8 @@ class RecordService : Service() {
         if (stopped) return
         stopped = true
         main.removeCallbacks(ticker)
+        orientationListener?.disable()
+        orientationListener = null
         var saved = false
 
         try { session?.stopRepeating() } catch (_: Exception) {}
@@ -545,7 +590,7 @@ class RecordService : Service() {
         recording = false
         starting = false
         val text = when {
-            saved -> "$message\nSaved to Movies/VlogCam"
+            saved -> "$message\nSaved to Movies/VlogCam (${shapeLabel()}, ${sizeLabel()})"
             wasRecording -> "$message\n(Recording was too short to save)"
             else -> message
         }
