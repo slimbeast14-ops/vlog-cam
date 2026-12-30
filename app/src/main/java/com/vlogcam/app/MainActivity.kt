@@ -2,6 +2,7 @@ package com.vlogcam.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -35,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var micText: TextView
     private lateinit var warnText: TextView
+    private lateinit var liveText: TextView
     private lateinit var msgText: TextView
     private lateinit var levelBar: ProgressBar
     private lateinit var camSpinner: Spinner
@@ -52,14 +54,15 @@ class MainActivity : Activity() {
 
     private var micDevices: List<AudioDeviceInfo> = emptyList()
     private var recording = false
+    private var visible = false
+
+    // "Mic live" check: the app listens while this screen is open
+    private var liveConfirmed = false
+    private var wrongMic = false
+    private var lastRouted: AudioDeviceInfo? = null
 
     private val tester = MicTester { level, routed ->
-        ui.post {
-            if (!recording) {
-                levelBar.progress = level
-                if (routed.isNotEmpty()) micText.text = "Listening to: $routed"
-            }
-        }
+        ui.post { onTesterLevel(level, routed) }
     }
 
     private val snapListener: (RecSnapshot) -> Unit = { render(it) }
@@ -111,7 +114,13 @@ class MainActivity : Activity() {
         micText = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE) }
         warnText = TextView(this).apply { textSize = 14f; setTextColor(Color.rgb(255, 120, 120)) }
         levelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        liveText = TextView(this).apply {
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
         col.addView(statusText)
+        col.addView(liveText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10); bottomMargin = dp(6) })
         col.addView(shapeText)
         col.addView(micText)
         col.addView(levelBar, LinearLayout.LayoutParams(-1, dp(14)).apply { topMargin = dp(6) })
@@ -175,6 +184,11 @@ class MainActivity : Activity() {
         orientSpinner.onItemSelectedListener = onChange
         aspectSpinner.onItemSelectedListener = onChange
         updateShapeText()
+
+        micSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = startListening()
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
     }
 
     private fun isLandscape() = orientSpinner.selectedItemPosition == 1
@@ -204,10 +218,12 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        visible = true
         am.registerAudioDeviceCallback(devCallback, ui)
         RecState.listeners.add(snapListener)
         render(RecState.snap)
         refreshMics()
+        startListening()
     }
 
     override fun onResume() {
@@ -216,6 +232,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        visible = false
         tester.stop()
         updateTestButton()
         RecState.listeners.remove(snapListener)
@@ -224,6 +241,7 @@ class MainActivity : Activity() {
     }
 
     private fun render(s: RecSnapshot) {
+        val wasRecording = recording
         recording = s.recording
         val settings = listOf(camSpinner, qualSpinner, orientSpinner, aspectSpinner, micSpinner, previewCheck)
         settings.forEach { it.isEnabled = !s.recording }
@@ -237,15 +255,21 @@ class MainActivity : Activity() {
                 if (s.holdOk) "" else "\n⚠ " + (if (isLandscape()) "Hold the phone sideways" else "Hold the phone upright")
             levelBar.progress = s.level
             startBtn.text = "■  Stop recording"
+            if (s.warning?.startsWith("NO SOUND") == true) {
+                setLive("⚠ NO SOUND – check the mic", "#C62828")
+            } else {
+                setLive("● Recording sound", "#2E7D32")
+            }
         } else {
             statusText.text = "Ready"
             statusText.setTextColor(Color.WHITE)
             if (!tester.isRunning) {
                 levelBar.progress = 0
-                micText.text = "Pick a mic below, then tap \"Test mic\" to check it."
+                micText.text = "Mic check paused"
             }
             startBtn.text = "●  Start recording"
             updateShapeText()
+            if (wasRecording && visible) startListening() else renderLive()
         }
         warnText.text = s.warning?.let { "⚠ $it" } ?: ""
         msgText.text = s.message ?: ""
@@ -267,9 +291,71 @@ class MainActivity : Activity() {
             if (idx >= 0) micRestored = true
         }
         micSpinner.setSelection(if (idx >= 0) idx + 1 else 0)
-        if (!recording && !tester.isRunning) {
-            val external = micDevices.any { !Mics.isBuiltIn(it) }
-            warnText.text = if (external) "" else "⚠ No external mic detected. Plug in the receiver."
+        if (!recording) {
+            warnText.text = ""
+            startListening()
+        }
+    }
+
+    // ------------------------------------------------------------ mic live
+
+    private fun targetIsExternal(): Boolean = selectedMicDevice()?.let { !Mics.isBuiltIn(it) } ?: false
+
+    /** Starts (or restarts) listening to the chosen mic; it has to be heard again before it counts as live. */
+    private fun startListening() {
+        if (recording || !visible) return
+        liveConfirmed = false
+        wrongMic = false
+        lastRouted = null
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            tester.start(selectedMicDevice())
+        }
+        updateTestButton()
+        renderLive()
+    }
+
+    private fun onTesterLevel(level: Int, routed: AudioDeviceInfo?) {
+        if (recording) return
+        levelBar.progress = level
+        if (routed != null) {
+            lastRouted = routed
+            micText.text = "Listening to: ${Mics.label(routed)}"
+        }
+        // wireless chosen, but Android is feeding the phone's own mic
+        wrongMic = targetIsExternal() && routed != null && Mics.isBuiltIn(routed)
+        if (!wrongMic && !liveConfirmed && level >= Mics.LIVE_LEVEL) {
+            liveConfirmed = true
+            Buzz.play(this, Buzz.LIVE)
+        }
+        renderLive()
+    }
+
+    private fun setLive(text: String, color: String) {
+        liveText.text = text
+        liveText.setBackgroundColor(Color.parseColor(color))
+    }
+
+    private fun renderLive() {
+        if (recording) return
+        val external = micDevices.any { !Mics.isBuiltIn(it) }
+        val target = selectedMicDevice()
+        when {
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
+                setLive("Allow the microphone (setup button below)", "#5D4037")
+            !tester.isRunning && !liveConfirmed ->
+                setLive("Mic check paused – tap \"Listen to mic\"", "#424242")
+            target != null && Mics.isBuiltIn(target) && !external ->
+                setLive("⚠ Receiver not plugged in – phone mic only", "#E65100")
+            wrongMic ->
+                setLive("⚠ Phone mic is being used, not the wireless", "#C62828")
+            liveConfirmed && target != null && Mics.isBuiltIn(target) ->
+                setLive("✓ Phone mic working", "#2E7D32")
+            liveConfirmed ->
+                setLive("✓ Wireless mic LIVE", "#2E7D32")
+            target != null && Mics.isBuiltIn(target) ->
+                setLive("Phone mic – say something to check it", "#424242")
+            else ->
+                setLive("Receiver plugged in – waiting for sound…\nTurn the mic on, then say something", "#424242")
         }
     }
 
@@ -284,7 +370,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateTestButton() {
-        testBtn.text = if (tester.isRunning) "Stop test" else "Test mic (speak into it)"
+        testBtn.text = if (tester.isRunning) "Pause mic check" else "Listen to mic"
     }
 
     private fun onTestMic() {
@@ -295,10 +381,11 @@ class MainActivity : Activity() {
         if (tester.isRunning) {
             tester.stop()
             levelBar.progress = 0
+            updateTestButton()
+            renderLive()
         } else {
-            tester.start(selectedMicDevice())
+            startListening()
         }
-        updateTestButton()
     }
 
     // ------------------------------------------------------------ start/stop
@@ -312,6 +399,32 @@ class MainActivity : Activity() {
             requestRuntimePerms()
             return
         }
+        if (!liveConfirmed) {
+            val external = micDevices.any { !Mics.isBuiltIn(it) }
+            val target = selectedMicDevice()
+            val phoneChosen = target != null && Mics.isBuiltIn(target) && external
+            if (!phoneChosen) {
+                val msg = when {
+                    !external -> "The wireless receiver isn't plugged in, so the phone's own mic will be used."
+                    wrongMic -> "Android is using the phone's own mic, not the wireless one."
+                    else -> "No sound has come through the wireless mic yet.\n\n" +
+                        "Make sure the transmitter is on and paired (hold its button), then say something. " +
+                        "You'll feel one buzz when it's live."
+                }
+                AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Mic not confirmed")
+                    .setMessage(msg)
+                    .setPositiveButton("Record anyway") { _, _ -> beginRecording() }
+                    .setNegativeButton("Wait", null)
+                    .show()
+                return
+            }
+        }
+        beginRecording()
+    }
+
+    private fun beginRecording() {
+        if (recording) return
         tester.stop()
         saveSettings()
         val i = Intent(this, RecordService::class.java)
@@ -344,6 +457,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshSetupButtons()
+        startListening()
     }
 
     private fun openOverlaySettings() {

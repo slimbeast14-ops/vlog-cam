@@ -6,11 +6,34 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.content.Context
+import android.os.VibrationEffect
+import android.os.Vibrator
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
 
+/** Vibration patterns you can tell apart without looking at the phone. */
+object Buzz {
+    /** One firm buzz: the wireless mic is live. */
+    val LIVE = longArrayOf(0, 350)
+    /** Three quick buzzes: no sound is coming in. */
+    val SILENCE = longArrayOf(0, 180, 120, 180, 120, 180)
+    /** One long buzz: something else is wrong (mic changed or unplugged). */
+    val WARNING = longArrayOf(0, 600)
+
+    @Suppress("DEPRECATION")
+    fun play(ctx: Context, pattern: LongArray) {
+        try {
+            val v = ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        } catch (_: Exception) {}
+    }
+}
+
 object Mics {
+    /** Meter reading (0..100) that counts as "the mic is hearing something real". */
+    const val LIVE_LEVEL = 35
     private val allowed = setOf(
         AudioDeviceInfo.TYPE_BUILTIN_MIC,
         AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -56,7 +79,7 @@ object Mics {
 }
 
 /** Listens to the chosen mic without recording anything, so you can check it works. */
-class MicTester(private val onLevel: (level: Int, routed: String) -> Unit) {
+class MicTester(private val onLevel: (level: Int, routed: AudioDeviceInfo?) -> Unit) {
     @Volatile
     private var running = false
     private var thread: Thread? = null
@@ -92,14 +115,14 @@ class MicTester(private val onLevel: (level: Int, routed: String) -> Unit) {
             try {
                 rec.startRecording()
                 val buf = ShortArray(2048)
-                var routed = ""
+                var routed: AudioDeviceInfo? = null
                 var loops = 0
                 while (running) {
                     val n = rec.read(buf, 0, buf.size)
                     if (n > 0) {
                         var peak = 0
                         for (i in 0 until n) peak = max(peak, abs(buf[i].toInt()))
-                        if (loops % 10 == 0) routed = rec.routedDevice?.let { Mics.label(it) } ?: ""
+                        if (loops % 10 == 0) routed = rec.routedDevice
                         loops++
                         onLevel(Mics.levelFromPeak(peak), routed)
                     } else if (n < 0) break

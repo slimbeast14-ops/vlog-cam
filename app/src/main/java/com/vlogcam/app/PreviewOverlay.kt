@@ -228,9 +228,15 @@ class PreviewOverlay(
 
     fun setStatus(
         time: String, mic: String, level: Int, warning: Boolean,
-        shapeText: String, holdOk: Boolean, landscape: Boolean
+        shapeText: String, holdOk: Boolean, landscape: Boolean, silent: Boolean
     ) {
-        timeText.text = "● $time"
+        if (silent) {
+            timeText.text = "● $time  ⚠ NO SOUND"
+            timeText.setBackgroundColor(Color.argb(230, 210, 30, 30))
+        } else {
+            timeText.text = "● $time"
+            timeText.setBackgroundColor(Color.argb(150, 0, 0, 0))
+        }
         micText.text = mic
         micText.setTextColor(if (warning) Color.rgb(255, 120, 120) else Color.WHITE)
         levelBar.level = level

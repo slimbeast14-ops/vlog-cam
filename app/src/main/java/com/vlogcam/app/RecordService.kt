@@ -109,6 +109,9 @@ class RecordService : Service() {
     private var warningNow: String? = null
     private var lastWarning: String? = null
     private var heldSideways: Boolean? = null
+    private var lastSoundAt = 0L
+    private var silent = false
+    private var lastSilenceBuzz = 0L
     private var orientationListener: OrientationEventListener? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -153,6 +156,8 @@ class RecordService : Service() {
         landscape = i.getBooleanExtra(EXTRA_LANDSCAPE, false)
         wide = i.getBooleanExtra(EXTRA_WIDE, false)
         heldSideways = null
+        silent = false
+        lastSilenceBuzz = 0L
         wantPreview = i.getBooleanExtra(EXTRA_PREVIEW, true)
         val micId = i.getIntExtra(EXTRA_MIC_ID, -1)
 
@@ -399,6 +404,7 @@ class RecordService : Service() {
         recording = true
         starting = false
         startTime = SystemClock.elapsedRealtime()
+        lastSoundAt = startTime
         wallStart = System.currentTimeMillis()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vlogcam:rec").apply {
@@ -417,6 +423,17 @@ class RecordService : Service() {
             val r = recorder ?: return
             val amp = try { r.maxAmplitude } catch (_: Exception) { 0 }
             val level = Mics.levelFromPeak(amp)
+            val now = SystemClock.elapsedRealtime()
+            if (amp > 40) lastSoundAt = now
+            val silentNow = now - lastSoundAt > 10_000
+            if (silentNow != silent) {
+                silent = silentNow
+                updateRouting(r)
+            }
+            if (silent && now - lastSilenceBuzz > 30_000) {
+                lastSilenceBuzz = now
+                Buzz.play(this@RecordService, Buzz.SILENCE)
+            }
             val secs = ((SystemClock.elapsedRealtime() - startTime) / 1000).toInt()
             if (count % 7 == 0) updateRouting(r)
             count++
@@ -434,7 +451,7 @@ class RecordService : Service() {
                     holdOk = hold, message = null
                 )
             }
-            overlay?.setStatus(time, label, level, warn != null, shape, hold, landscape)
+            overlay?.setStatus(time, label, level, warn != null, shape, hold, landscape, silent)
             main.postDelayed(this, 150)
         }
     }
@@ -445,6 +462,7 @@ class RecordService : Service() {
         micLabelNow = routed?.let { Mics.label(it) } ?: micDevice?.let { Mics.label(it) } ?: "Phone mic"
         val wantedExternal = micDevice?.let { !Mics.isBuiltIn(it) } ?: false
         warningNow = when {
+            silent -> "NO SOUND coming in – check the mic is on and paired!"
             micLost -> "Mic disconnected – recording with phone mic!"
             wantedExternal && routed != null && Mics.isBuiltIn(routed) ->
                 "Wireless mic is NOT being used – phone mic is active!"
@@ -452,7 +470,7 @@ class RecordService : Service() {
         }
         if (warningNow != lastWarning) {
             lastWarning = warningNow
-            if (warningNow != null) vibrate()
+            if (warningNow != null && !silent) Buzz.play(this, Buzz.WARNING)
             updateNotification()
         }
     }
