@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "VlogCam"
-include(":app")
+include(":app", ":thumbs")

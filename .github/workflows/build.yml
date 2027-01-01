@@ -23,21 +23,27 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Build debug APK
+      - name: Build debug APKs
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk VlogCam.apk
+      - name: Rename APKs
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VlogCam.apk
+          cp thumbs/build/outputs/apk/debug/thumbs-debug.apk ThumbnailMaker.apk
 
       - name: Keep a copy in the run
         uses: actions/upload-artifact@v4
         with:
           name: VlogCam-APK
-          path: VlogCam.apk
+          path: |
+            VlogCam.apk
+            ThumbnailMaker.apk
 
-      - name: Publish a release with the APK (easy phone download)
+      - name: Publish a release with the APKs (easy phone download)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Vlog Cam build ${{ github.run_number }}
-          files: VlogCam.apk
+          files: |
+            VlogCam.apk
+            ThumbnailMaker.apk
